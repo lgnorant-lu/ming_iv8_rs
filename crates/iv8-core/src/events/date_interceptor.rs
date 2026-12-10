@@ -138,15 +138,16 @@ pub const DATE_SHIM_JS: &str = r#"
     const _iv8_now = globalThis.__iv8_now__;
 
     function PatchedDate(...args) {
+        if (!new.target) {
+            // Date(...) called as a function (any args) → current-time string,
+            // never an object (Chrome: typeof Date() === "string").
+            return new _OriginalDate(_iv8_now()).toString();
+        }
         if (args.length === 0) {
             // new Date() → use logical time
             return new _OriginalDate(_iv8_now());
         }
-        if (new.target) {
-            return new _OriginalDate(...args);
-        }
-        // Date() without new → string representation
-        return new _OriginalDate(_iv8_now()).toString();
+        return new _OriginalDate(...args);
     }
 
     // Copy static methods
@@ -165,6 +166,39 @@ pub const DATE_SHIM_JS: &str = r#"
         configurable: true,
         enumerable: false,
     });
+})();
+"#;
+
+/// Repair Date.prototype.toString AFTER freeze_all_prototypes.
+///
+/// freeze/fix_op_callbacks clobbers the Date stringifier into a native shell
+/// that returns the literal "[object code]" (the same breakage URL_SHIM_JS and
+/// CANVAS2D_SHIM_JS repair post-freeze). toDateString() and toTimeString()
+/// survive intact, so compose the canonical Chrome form from them, e.g.
+/// "Thu Jan 01 1970 08:00:00 GMT+0800 (China Standard Time)".
+///
+/// A broken Date().toString() is a hard anti-bot tell: timezone fingerprinting
+/// almost always reads new Date().toString() / Date(), and "[object code]"
+/// diverges from every real browser. Must be eval'd AFTER freeze_all_prototypes.
+pub const DATE_TOSTRING_FIX_JS: &str = r#"
+(function() {
+    try {
+        var proto = Date.prototype;
+        var dts = proto.toDateString;
+        var tts = proto.toTimeString;
+        var fixed = function toString() {
+            var t = this.getTime();
+            if (t !== t) return 'Invalid Date';
+            return dts.call(this) + ' ' + tts.call(this);
+        };
+        Object.defineProperty(proto, 'toString', {
+            value: fixed,
+            writable: true,
+            configurable: true,
+            enumerable: false,
+        });
+        try { proto.toString.__iv8_native = true; } catch(e) {}
+    } catch(e) {}
 })();
 "#;
 
@@ -191,7 +225,8 @@ unsafe extern "C" fn iv8_now_callback(info: *const v8::FunctionCallbackInfo) {
                 let duration = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
-                duration.as_secs_f64() * 1000.0
+                // Date.now() must be integer ms (Chrome floors); as_secs_f64()*1000 leaked sub-ms -> bot tell
+                duration.as_millis() as f64
             }
         };
 

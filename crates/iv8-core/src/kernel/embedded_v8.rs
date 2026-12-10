@@ -1553,6 +1553,11 @@ impl EmbeddedV8Kernel {
             )
             .ok();
             kernel.eval(
+                crate::events::date_interceptor::DATE_TOSTRING_FIX_JS,
+                crate::kernel::EvalOpts::default(),
+            )
+            .ok();
+            kernel.eval(
                 crate::kernel::post_hoc_fixes::RECEIVER_SHIM_FIX_JS,
                 crate::kernel::EvalOpts::default(),
             )
@@ -1741,6 +1746,12 @@ impl EmbeddedV8Kernel {
                 crate::kernel::post_hoc_fixes::FUNCTION_TO_STRING_FIX_JS);
             let ok = v8::Script::compile(scope, js, None).and_then(|s| s.run(scope)).is_some();
             crate::telemetry::post_hoc_fix_complete("FUNCTION_TO_STRING_FIX_JS", ok);
+
+            // Install the toString override as a genuine NATIVE, non-constructable
+            // function (the JS pass above only tagged shims with __iv8_native).
+            crate::telemetry::post_hoc_fix_start("FUNCTION_TO_STRING_NATIVE");
+            let native_ok = install_native_fn_tostring(scope, global);
+            crate::telemetry::post_hoc_fix_complete("FUNCTION_TO_STRING_NATIVE", native_ok);
 
             // After all post-hoc installs: hide internal bridge keys from enumeration.
             crate::telemetry::post_hoc_fix_start("HIDE_IV8_INTERNAL_ENUM_JS");
@@ -5412,4 +5423,112 @@ mod tests {
             "microtask must drain after eval; setTimeout macrotask should NOT fire yet"
         );
     }
+}
+
+
+// ─── Native Function.prototype.toString (anti-detection) ────────────────────
+//
+// Installs Function.prototype.toString as a genuine native, NON-constructable
+// function. A JS-function override is detectable: `class X extends
+// Function.prototype.toString {}` does not throw (JS functions are
+// constructors), and V8 renders the resulting TypeError message via its C++
+// ToString (bypassing any JS shim), leaking the shim's source. A native fn
+// (no JS source + ConstructorBehavior::Throw) renders as `[native code]`
+// everywhere and throws correctly on `extends`, matching Chrome.
+//
+// The real V8 toString is passed as the callback `data`: it renders real source
+// for user functions and `[native code]` for genuine natives; shim wrappers
+// tagged __iv8_native (by FUNCTION_TO_STRING_FIX_JS) get a synthesized
+// `function NAME() { [native code] }`.
+fn install_native_fn_tostring(
+    scope: &v8::PinScope<'_, '_>,
+    global: v8::Local<v8::Object>,
+) -> bool {
+    let func_key = crate::v8_utils::v8_string(scope, "Function");
+    let func_ctor = match global.get(scope, func_key.into()) {
+        Some(v) if v.is_object() => v,
+        _ => return false,
+    };
+    let func_ctor_obj: v8::Local<v8::Object> = unsafe { v8::Local::cast_unchecked(func_ctor) };
+    let proto_key = crate::v8_utils::v8_string(scope, "prototype");
+    let proto = match func_ctor_obj.get(scope, proto_key.into()) {
+        Some(v) if v.is_object() => v,
+        _ => return false,
+    };
+    let proto_obj: v8::Local<v8::Object> = unsafe { v8::Local::cast_unchecked(proto) };
+    let ts_key = crate::v8_utils::v8_string(scope, "toString");
+    let orig_ts = match proto_obj.get(scope, ts_key.into()) {
+        Some(v) if v.is_function() => v,
+        _ => return false,
+    };
+    let native = match v8::Function::builder_raw(native_fn_tostring_trampoline)
+        .data(orig_ts)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .length(0)
+        .build(scope)
+    {
+        Some(f) => f,
+        None => return false,
+    };
+    let name_str = crate::v8_utils::v8_string(scope, "toString");
+    native.set_name(name_str);
+    proto_obj.set(scope, ts_key.into(), native.into());
+    true
+}
+
+unsafe extern "C" fn native_fn_tostring_trampoline(info: *const v8::FunctionCallbackInfo) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let info_ref = unsafe { &*info };
+        v8::callback_scope!(unsafe scope, info_ref);
+        let args = v8::FunctionCallbackArguments::from_function_callback_info(info_ref);
+        let mut rv = v8::ReturnValue::from_function_callback_info(info_ref);
+        let this = args.this();
+        let data = args.data();
+        if !data.is_function() {
+            let out = crate::v8_utils::v8_string(scope, "function toString() { [native code] }");
+            rv.set(out.into());
+            return;
+        }
+        let orig_fn: v8::Local<v8::Function> = unsafe { v8::Local::cast_unchecked(data) };
+        let no_args: [v8::Local<v8::Value>; 0] = [];
+        let src = orig_fn.call(scope, this.into(), &no_args);
+        let src_str = match src {
+            Some(v) => v.to_rust_string_lossy(scope),
+            None => {
+                let out = crate::v8_utils::v8_string(scope, "function () { [native code] }");
+                rv.set(out.into());
+                return;
+            }
+        };
+        // Genuine native (or our own native toString): V8 already says [native code].
+        if src_str.contains("[native code]") {
+            let out = crate::v8_utils::v8_string(scope, &src_str);
+            rv.set(out.into());
+            return;
+        }
+        // Shim wrapper tagged __iv8_native -> synthesize native form.
+        let marker_key = crate::v8_utils::v8_string(scope, "__iv8_native");
+        let is_native = this
+            .get(scope, marker_key.into())
+            .map(|v| v.is_true())
+            .unwrap_or(false);
+        if is_native {
+            let name_key = crate::v8_utils::v8_string(scope, "name");
+            let name = this
+                .get(scope, name_key.into())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let out_s = if name.is_empty() {
+                "function () { [native code] }".to_string()
+            } else {
+                format!("function {}() {{ [native code] }}", name)
+            };
+            let out = crate::v8_utils::v8_string(scope, &out_s);
+            rv.set(out.into());
+            return;
+        }
+        // User JS function: real source.
+        let out = crate::v8_utils::v8_string(scope, &src_str);
+        rv.set(out.into());
+    }));
 }

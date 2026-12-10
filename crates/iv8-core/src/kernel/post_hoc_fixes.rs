@@ -1231,23 +1231,14 @@ pub const FUNCTION_TO_STRING_FIX_JS: &str = r#"
                 }
             } catch(e) {}
         }
-        // Override Function.prototype.toString
-        var origToString = Function.prototype.toString;
-        var nativePattern = /\[native code\]/;
-        Function.prototype.toString = function toString() {
-            var s = '';
-            try { s = origToString.call(this); } catch(e) { return 'function () { [native code] }'; }
-            if (nativePattern.test(s)) return s;
-            if (this.__iv8_native) {
-                var name = '';
-                try { name = this.name || ''; } catch(e) {}
-                if (name) return 'function ' + name + '() { [native code] }';
-                return 'function () { [native code] }';
-            }
-            return s;
-        };
-        try { Object.defineProperty(Function.prototype.toString, 'name', { value: 'toString' }); } catch(e) {}
-        try { Function.prototype.toString.__iv8_native = true; } catch(e) {}
+        // NOTE: the Function.prototype.toString override is installed NATIVELY in
+        // Rust (install_native_fn_tostring) AFTER this marking pass, so the
+        // replacement is a genuine non-constructable native function. A JS-function
+        // override is detectable: a `class X extends Function.prototype.toString {}`
+        // would NOT throw (JS functions are constructors), and V8's TypeError message
+        // would leak the shim source (V8 builds that message via C++ ToString,
+        // bypassing a JS shim). This pass only tags shim wrappers with __iv8_native
+        // so the native callback can decide which functions report [native code].
     })();
 "#;
 

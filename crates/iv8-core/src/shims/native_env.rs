@@ -882,7 +882,8 @@ unsafe extern "C" fn nav_permissions(info: *const v8::FunctionCallbackInfo) {
         let mut rv = v8::ReturnValue::from_function_callback_info(info_ref);
         let obj = v8::Object::new(scope);
         // query(descriptor) → Promise<{state: 'granted'|'denied'|'prompt'}>
-        let query_tmpl = v8::FunctionTemplate::builder_raw(permissions_query_cb).build(scope);
+        let query_tmpl = v8::FunctionTemplate::builder_raw(permissions_query_cb).length(1).build(scope);
+        query_tmpl.set_class_name(crate::v8_utils::v8_string(scope, "query"));
         let query_fn = crate::v8_utils::v8_fn(scope, &query_tmpl);
         let query_key = crate::v8_utils::v8_string(scope, "query");
         obj.set(scope, query_key.into(), query_fn.into());
@@ -895,6 +896,25 @@ unsafe extern "C" fn permissions_query_cb(info: *const v8::FunctionCallbackInfo)
         let info_ref = unsafe { &*info };
         v8::callback_scope!(unsafe scope, info_ref);
         let mut rv = v8::ReturnValue::from_function_callback_info(info_ref);
+        // Chrome: permissions.query() with no args returns a REJECTED promise with a
+        // TypeError (WebIDL required-argument check), NOT a resolved {state:'prompt'}.
+        // A resolve here is a detectable tell (Kasada probe navigator.permissions
+        // .query().catch(e=>e.stack) gets an object instead of a stack string).
+        {
+            let __args = v8::FunctionCallbackArguments::from_function_callback_info(info_ref);
+            if __args.length() < 1 {
+                if let Some(resolver) = v8::PromiseResolver::new(scope) {
+                    let msg = crate::v8_utils::v8_string(
+                        scope,
+                        "Failed to execute 'query' on 'Permissions': 1 argument required, but only 0 present.",
+                    );
+                    let exc = v8::Exception::type_error(scope, msg);
+                    let _ = resolver.reject(scope, exc);
+                    rv.set(resolver.get_promise(scope).into());
+                    return;
+                }
+            }
+        }
         let isolate: &v8::Isolate = &*scope;
         let state = RuntimeState::get(isolate);
         // Return Promise.resolve({state: 'prompt'})
